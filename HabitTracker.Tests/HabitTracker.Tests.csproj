@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <!-- Plain net10.0 tests for the Android-free logic. The sources are linked from
+         the app project (Data/, Core/, StatisticsCalculator.cs) so they compile
+         without the Android workload and run without an emulator. -->
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <IsPackable>false</IsPackable>
+        <IsTestProject>true</IsTestProject>
+    </PropertyGroup>
+    <ItemGroup>
+        <Compile Include="..\HabitTracker\Data\**\*.cs" LinkBase="Linked\Data" />
+        <Compile Include="..\HabitTracker\Core\**\*.cs" LinkBase="Linked\Core" />
+        <Compile Include="..\HabitTracker\StatisticsCalculator.cs" Link="Linked\StatisticsCalculator.cs" />
+    </ItemGroup>
+    <ItemGroup>
+        <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+        <PackageReference Include="xunit" Version="2.9.2" />
+        <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+        <PackageReference Include="sqlite-net-pcl" Version="1.9.172" />
+        <PackageReference Include="SQLitePCLRaw.bundle_green" Version="2.1.11" />
+        <!-- Pin the native SQLite build past GHSA-2m69-gcr7-jv3q (bundle_green 2.1.11 pulls a vulnerable one) -->
+        <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.14" />
+    </ItemGroup>
+    <ItemGroup>
+        <Using Include="Xunit" />
+    </ItemGroup>
+</Project>

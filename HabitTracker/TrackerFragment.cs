@@ -1,4 +1,4 @@
-﻿using _Microsoft.Android.Resource.Designer;
+using _Microsoft.Android.Resource.Designer;
 using Android.Content;
 using Android.Util;
 using Android.Views;
@@ -7,6 +7,7 @@ using AndroidX.RecyclerView.Widget;
 using HabitTracker.Data;
 using Android.Graphics.Drawables;
 using System.Globalization;
+using HabitTracker.Core;
 using AlertDialog = AndroidX.AppCompat.App.AlertDialog;
 using Fragment = AndroidX.Fragment.App.Fragment;
 
@@ -15,7 +16,9 @@ namespace HabitTracker
     public class TrackerFragment(Database database) : Fragment
     {
         // Required by the FragmentManager when restoring state (e.g. after Activity.Recreate)
-        public TrackerFragment() : this(MainActivity.SharedDatabase!) { }
+        public TrackerFragment() : this(Database.Shared) { }
+
+        private const string SelectedDateKey = "selected_date_ticks";
 
         private RecyclerView? _recyclerView;
         private View? _emptyState;
@@ -25,12 +28,24 @@ namespace HabitTracker
         private TextView? _relativeDateText;
         private Button? _pickDateButton;
         private LinearLayout? _weekStrip;
-        private readonly List<Habit> _habits = [];
-        private readonly List<HabitCompletion> _completions = [];
         private TrackerAdapter? _adapter;
         private ItemTouchHelper? _itemTouchHelper;
         private readonly Database _database = database;
         private DateTime _selectedDate = DateTime.Today;
+
+        // Theme and language changes recreate the activity; keep the day the user was on
+        public override void OnCreate(Bundle? savedInstanceState)
+        {
+            base.OnCreate(savedInstanceState);
+            var ticks = savedInstanceState?.GetLong(SelectedDateKey, 0) ?? 0;
+            if (ticks > 0) _selectedDate = new DateTime(ticks).Date;
+        }
+
+        public override void OnSaveInstanceState(Bundle outState)
+        {
+            base.OnSaveInstanceState(outState);
+            outState.PutLong(SelectedDateKey, _selectedDate.Date.Ticks);
+        }
 
         public override View? OnCreateView(LayoutInflater inflater, ViewGroup? container, Bundle? savedInstanceState)
         {
@@ -48,24 +63,17 @@ namespace HabitTracker
             if (_recyclerView != null)
             {
                 _recyclerView.SetLayoutManager(new LinearLayoutManager(Activity));
-                _adapter = new TrackerAdapter(_habits, _completions,
-                    position => UiSafe.Run(Context, () => OnItemClick(position)));
+                _adapter = new TrackerAdapter(
+                    onItemClick: position => UiSafe.Run(Context, () => OnItemClick(position)),
+                    onRemove: position => UiSafe.Run(Context, () => RemoveFromDayAsync(position)));
                 _recyclerView.SetAdapter(_adapter);
-                
+
                 if (_recyclerView.GetItemAnimator() is SimpleItemAnimator animator)
                     animator.SupportsChangeAnimations = false;
 
-                var callback = new TrackerSwipeCallback(position => UiSafe.Run(Context, async () =>
-                    {
-                        var completion = _adapter?.GetCompletionAt(position);
-                        if (completion == null) return;
-                        await _database.DeleteHabitCompletionAsync(completion);
-                        Activity?.RunOnUiThread(() =>
-                        {
-                            if (Activity == null) return;
-                            LoadData();
-                        });
-                    }), position => UiSafe.Run(Context, () => OnItemClick(position)),
+                var callback = new TrackerSwipeCallback(
+                    position => UiSafe.Run(Context, () => RemoveFromDayAsync(position)),
+                    position => UiSafe.Run(Context, () => OnItemClick(position)),
                     position => _adapter?.GetCompletionAt(position)?.CompletedDate.HasValue == true,
                     Context, ResetSwipeState);
 
@@ -74,21 +82,20 @@ namespace HabitTracker
             }
 
             if (_addButton != null)
-            {
-                _addButton.Click += (_, _) => { ShowAddTrackedHabitDialog(); };
-            }
+                _addButton.Click += (_, _) => ShowAddTrackedHabitDialog();
 
             if (_copyWeekButton != null)
-            {
                 _copyWeekButton.Click += (_, _) => UiSafe.Run(Context, CopyHabitsForWeek);
-            }
 
-            // Both the compact card and its button open the picker, giving a larger tap target
+            // The date card opens the month overview; its button opens the plain date picker
             var dateContainer = view?.FindViewById<View>(ResourceConstant.Id.date_display_container);
             if (_pickDateButton != null)
                 _pickDateButton.Click += (_, _) => ShowDatePicker();
             if (dateContainer != null)
-                dateContainer.Click += (_, _) => ShowDatePicker();
+            {
+                dateContainer.Click += (_, _) => ShowMonthCalendar();
+                dateContainer.ContentDescription = GetString(ResourceConstant.String.open_month_view);
+            }
 
             UpdateDateText();
             LoadData();
@@ -104,6 +111,15 @@ namespace HabitTracker
             if (!hidden) LoadData();
         }
 
+        // Jumps to a date, e.g. today when opened from the widget or a notification
+        public void ShowDate(DateTime date)
+        {
+            _selectedDate = date.Date;
+            if (View == null) return;
+            UpdateDateText();
+            LoadData();
+        }
+
         private CultureInfo GetCurrentCulture()
         {
             var prefs = Activity?.GetSharedPreferences("HabitTrackerPrefs", FileCreationMode.Private);
@@ -117,21 +133,22 @@ namespace HabitTracker
             var builder = MaterialDatePicker.Builder.DatePicker();
             builder.SetTitleText(GetString(ResourceConstant.String.select_date));
 
-            // Convert DateTime to milliseconds for MaterialDatePicker
-            var selection =
-                (long)(_selectedDate.ToUniversalTime() - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc))
-                .TotalMilliseconds;
-            builder.SetSelection(Java.Lang.Long.ValueOf(selection));
+            // MaterialDatePicker works in UTC midnights: pass the selected calendar date
+            // as UTC rather than converting local midnight (which shifts the day east of UTC)
+            var utcMidnight = DateTime.SpecifyKind(_selectedDate.Date, DateTimeKind.Utc);
+            builder.SetSelection(Java.Lang.Long.ValueOf(new DateTimeOffset(utcMidnight).ToUnixTimeMilliseconds()));
 
             var picker = builder.Build();
             picker.AddOnPositiveButtonClickListener(new DatePickerPositiveListener(selectionMs =>
-            {
-                var date = DateTimeOffset.FromUnixTimeMilliseconds(selectionMs).DateTime.ToLocalTime();
-                _selectedDate = date;
-                UpdateDateText();
-                LoadData();
-            }));
+                ShowDate(DateTimeOffset.FromUnixTimeMilliseconds(selectionMs).UtcDateTime.Date)));
             picker.Show(ChildFragmentManager, "DATE_PICKER");
+        }
+
+        private void ShowMonthCalendar()
+        {
+            if (Activity == null) return;
+            UiSafe.Run(Context, () => MonthCalendarDialog.ShowAsync(Activity, _database, _selectedDate,
+                GetCurrentCulture(), ShowDate));
         }
 
         private void UpdateDateText()
@@ -155,7 +172,7 @@ namespace HabitTracker
                 ? GetString(ResourceConstant.String.add_to_tracker_today)
                 : string.Format(GetString(ResourceConstant.String.add_to_tracker_for), _selectedDate.ToString("MM-dd"));
         }
-        
+
         private void ResetSwipeState()
         {
             if (_recyclerView == null || _itemTouchHelper == null) return;
@@ -174,47 +191,47 @@ namespace HabitTracker
         private async Task LoadDataAsync()
         {
             if (Activity == null || _adapter == null) return;
+            var date = _selectedDate.Date;
 
-            var completions = await _database.GetHabitCompletionsForDateAsync(_selectedDate);
-            var activeHabits = await _database.GetHabitsAsync();
-            var archivedHabits = await _database.GetArchivedHabitsAsync();
-            var allHabits = activeHabits.Concat(archivedHabits).ToList();
-            var allCompletions = await _database.GetHabitCompletionsAsync();
+            // Scheduled habits appear on today and future days without manual adding
+            await _database.EnsureScheduledCompletionsAsync(date);
 
-            var pairedData = completions
-                .Select(c => new { Completion = c, Habit = allHabits.FirstOrDefault(h => h.Id == c.HabitId) })
-                .Where(p => p.Habit != null)
+            // Only the visible week is loaded — it feeds both the list and the week strip
+            var weekStart = DateMath.StartOfWeek(date);
+            var weekCompletions = await _database.GetHabitCompletionsInRangeAsync(weekStart, weekStart.AddDays(7));
+            var allHabits = await _database.GetAllHabitsAsync();
+            var habitById = allHabits.ToDictionary(h => h.Id);
+
+            var paired = weekCompletions
+                .Where(c => c.DueDate.Date == date && habitById.ContainsKey(c.HabitId))
+                .Select(c => (Habit: habitById[c.HabitId], Completion: c))
                 .OrderBy(p => p.Completion.CompletedDate.HasValue)
+                .ThenBy(p => p.Habit.SortOrder)
                 .ToList();
 
             Activity?.RunOnUiThread(() =>
             {
-                if (Activity != null)
-                {
-                    _adapter?.UpdateData(
-                        pairedData.Select(p => p.Habit!).ToList(),
-                        pairedData.Select(p => p.Completion).ToList());
-                    _emptyState?.Visibility = pairedData.Count == 0 ? ViewStates.Visible : ViewStates.Gone;
-                    UpdateWeekStrip(allCompletions, allHabits);
-                }
+                // A newer load for another date may have started meanwhile
+                if (Activity == null || date != _selectedDate.Date) return;
+                _adapter?.UpdateData(paired.Select(p => p.Habit).ToList(), paired.Select(p => p.Completion).ToList());
+                _emptyState?.Visibility = paired.Count == 0 ? ViewStates.Visible : ViewStates.Gone;
+                UpdateWeekStrip(weekStart, weekCompletions, habitById);
             });
 
             // Every data mutation funnels through LoadData, so this keeps home screen widgets fresh
             if (Context != null) HabitWidgetProvider.RequestUpdate(Context);
         }
 
-        // Renders the calendar week (Monday-start, matching CopyHabitsForWeek) around the
-        // selected date: day name, day number, and a dot per habit completed on that day.
-        private void UpdateWeekStrip(List<HabitCompletion> allCompletions, List<Habit> allHabits)
+        // Renders the Monday-start calendar week around the selected date: day name,
+        // day number, and a dot per habit completed on that day.
+        private void UpdateWeekStrip(DateTime weekStart, List<HabitCompletion> weekCompletions,
+            Dictionary<int, Habit> habitById)
         {
             if (_weekStrip == null || Context == null) return;
             _weekStrip.RemoveAllViews();
 
             var culture = GetCurrentCulture();
-            var colorByHabitId = allHabits.ToDictionary(h => h.Id, h => h.ColorHex);
-            var currentDayOfWeek = (int)_selectedDate.DayOfWeek;
-            var daysToSubtract = currentDayOfWeek == 0 ? 6 : currentDayOfWeek - 1;
-            var startOfWeek = _selectedDate.AddDays(-daysToSubtract).Date;
+            var summary = DateMath.SummarizeByDay(weekCompletions, habitById.Keys);
 
             var metrics = Context.Resources!.DisplayMetrics;
             int Dp(float v) => (int)TypedValue.ApplyDimension(ComplexUnitType.Dip, v, metrics);
@@ -223,7 +240,7 @@ namespace HabitTracker
 
             for (var i = 0; i < 7; i++)
             {
-                var date = startOfWeek.AddDays(i);
+                var date = weekStart.AddDays(i);
                 var isSelected = date == _selectedDate.Date;
                 var isToday = date == DateTime.Today;
 
@@ -275,16 +292,15 @@ namespace HabitTracker
                 };
                 dots.SetGravity(GravityFlags.Center);
 
-                var completedColors = allCompletions
-                    .Where(c => c.DueDate.Date == date && c.CompletedDate.HasValue)
-                    .Select(c => colorByHabitId.GetValueOrDefault(c.HabitId))
-                    .Where(hex => !string.IsNullOrEmpty(hex))
+                var completedColors = weekCompletions
+                    .Where(c => c.DueDate.Date == date && c.CompletedDate.HasValue && habitById.ContainsKey(c.HabitId))
+                    .Select(c => habitById[c.HabitId].ColorHex)
                     .Take(4)
                     .ToList();
                 foreach (var hex in completedColors)
                 {
                     Android.Graphics.Color dotColor;
-                    try { dotColor = Android.Graphics.Color.ParseColor(hex!); }
+                    try { dotColor = Android.Graphics.Color.ParseColor(hex); }
                     catch { dotColor = Res(ResourceConstant.Color.colorPrimary); }
                     if (isSelected) dotColor = Android.Graphics.Color.White;
 
@@ -301,13 +317,18 @@ namespace HabitTracker
                 }
                 column.AddView(dots);
 
+                // TalkBack reads the whole column as one item: "Thursday, June 11, 2 of 3 completed"
+                var (tracked, completed) = summary.GetValueOrDefault(date);
+                var description = date.ToString("dddd, MMMM d", culture) + ", " + (tracked == 0
+                    ? GetString(ResourceConstant.String.a11y_nothing_tracked)
+                    : string.Format(GetString(ResourceConstant.String.widget_progress), completed, tracked));
+                if (isSelected) description += ", " + GetString(ResourceConstant.String.a11y_selected);
+                column.ContentDescription = description;
+                for (var c = 0; c < column.ChildCount; c++)
+                    column.GetChildAt(c)!.ImportantForAccessibility = ImportantForAccessibility.No;
+
                 var tappedDate = date;
-                column.Click += (_, _) =>
-                {
-                    _selectedDate = tappedDate;
-                    UpdateDateText();
-                    LoadData();
-                };
+                column.Click += (_, _) => ShowDate(tappedDate);
 
                 _weekStrip.AddView(column);
             }
@@ -318,26 +339,45 @@ namespace HabitTracker
             var completion = _adapter?.GetCompletionAt(position);
             if (completion == null) return;
 
-            var isCompleting = !completion.CompletedDate.HasValue;
-
-            if (isCompleting)
+            if (!completion.CompletedDate.HasValue)
             {
                 await ShowNotesDialogAndComplete(completion);
             }
             else
             {
-                var updated = new HabitCompletion
-                {
-                    Id = completion.Id,
-                    HabitId = completion.HabitId,
-                    CreatedDate = completion.CreatedDate,
-                    DueDate = completion.DueDate,
-                    CompletedDate = null,
-                    Notes = completion.Notes
-                };
-                await _database.UpdateHabitCompletionAsync(updated);
+                await _database.UpdateHabitCompletionAsync(Copy(completion, completedDate: null, completion.Notes));
                 LoadData();
             }
+        }
+
+        private static HabitCompletion Copy(HabitCompletion c, DateTime? completedDate, string notes) => new()
+        {
+            Id = c.Id,
+            HabitId = c.HabitId,
+            CreatedDate = c.CreatedDate,
+            DueDate = c.DueDate,
+            CompletedDate = completedDate,
+            Notes = notes
+        };
+
+        // Swipe-left (or the TalkBack action) removes a habit from the day, with undo
+        private async Task RemoveFromDayAsync(int position)
+        {
+            var completion = _adapter?.GetCompletionAt(position);
+            var habit = _adapter?.GetHabitAt(position);
+            if (completion == null) return;
+            await _database.DeleteHabitCompletionAsync(completion);
+            LoadData();
+
+            UiSafe.ShowUndo(this,
+                string.Format(GetString(ResourceConstant.String.removed_from_day), habit?.Name ?? ""),
+                async () =>
+                {
+                    var restored = Copy(completion, completion.CompletedDate, completion.Notes);
+                    restored.Id = 0;
+                    await _database.SaveHabitCompletionAsync(restored);
+                    LoadData();
+                });
         }
 
         private async Task ShowNotesDialogAndComplete(HabitCompletion completion)
@@ -367,16 +407,7 @@ namespace HabitTracker
             var notes = await tcs.Task;
             if (notes == null) return;
 
-            var updated = new HabitCompletion
-            {
-                Id = completion.Id,
-                HabitId = completion.HabitId,
-                CreatedDate = completion.CreatedDate,
-                DueDate = completion.DueDate,
-                CompletedDate = DateTime.Now,
-                Notes = notes
-            };
-            await _database.UpdateHabitCompletionAsync(updated);
+            await _database.UpdateHabitCompletionAsync(Copy(completion, DateTime.Now, notes));
             LoadData();
         }
 
@@ -385,11 +416,12 @@ namespace HabitTracker
         private async Task ShowAddTrackedHabitDialogAsync()
         {
             if (Activity == null) return;
+            var date = _selectedDate.Date;
 
+            // Exclude habits already tracked on the selected date (read from the DB, not UI state)
             var allHabits = await _database.GetHabitsAsync();
-
-            // Exclude habits already tracked on the selected date
-            var alreadyTrackedIds = _completions.Select(c => c.HabitId).ToList();
+            var alreadyTrackedIds = (await _database.GetHabitCompletionsForDateAsync(date))
+                .Select(c => c.HabitId).ToHashSet();
             var availableHabits = allHabits.Where(h => !alreadyTrackedIds.Contains(h.Id)).ToList();
 
             if (availableHabits.Count == 0)
@@ -404,42 +436,32 @@ namespace HabitTracker
             builder.SetTitle(GetString(ResourceConstant.String.track_a_habit));
             builder.SetItems(habitNames, (_, e) => UiSafe.Run(Context, async () =>
             {
-                var selectedHabit = availableHabits[e.Which];
-                var newCompletion = new HabitCompletion
-                {
-                    HabitId = selectedHabit.Id,
-                    CreatedDate = DateTime.Now,
-                    DueDate = _selectedDate.Date,
-                    CompletedDate = null
-                };
-                await _database.SaveHabitCompletionAsync(newCompletion);
+                await _database.SaveHabitCompletionAsync(NewCompletion(availableHabits[e.Which].Id, date));
                 LoadData();
             }));
             builder.SetNeutralButton(GetString(ResourceConstant.String.add_all_activities), (_, _) => UiSafe.Run(Context, async () =>
             {
                 foreach (var habit in availableHabits)
-                {
-                    var newCompletion = new HabitCompletion
-                    {
-                        HabitId = habit.Id,
-                        CreatedDate = DateTime.Now,
-                        DueDate = _selectedDate.Date,
-                        CompletedDate = null
-                    };
-                    await _database.SaveHabitCompletionAsync(newCompletion);
-                }
-
+                    await _database.SaveHabitCompletionAsync(NewCompletion(habit.Id, date));
                 LoadData();
             }));
             builder.SetNegativeButton(GetString(ResourceConstant.String.cancel), (_, _) => { });
             builder.Show();
         }
 
+        private static HabitCompletion NewCompletion(int habitId, DateTime date) => new()
+        {
+            HabitId = habitId,
+            CreatedDate = DateTime.Now,
+            DueDate = date.Date
+        };
+
         private async Task CopyHabitsForWeek()
         {
             if (Activity == null) return;
+            var selected = _selectedDate.Date;
 
-            var currentCompletions = await _database.GetHabitCompletionsForDateAsync(_selectedDate);
+            var currentCompletions = await _database.GetHabitCompletionsForDateAsync(selected);
             if (currentCompletions.Count == 0)
             {
                 Toast.MakeText(Activity, GetString(ResourceConstant.String.no_habits_to_copy), ToastLength.Short)?.Show();
@@ -457,33 +479,22 @@ namespace HabitTracker
 
             if (!await tcs.Task) return;
 
-            var currentDayOfWeek = (int)_selectedDate.DayOfWeek;
-            var daysToSubtract = currentDayOfWeek == 0 ? 6 : currentDayOfWeek - 1;
-            var startOfWeek = _selectedDate.AddDays(-daysToSubtract).Date;
-
+            var startOfWeek = DateMath.StartOfWeek(selected);
             var daysAdded = 0;
             for (var i = 0; i < 7; i++)
             {
                 var targetDate = startOfWeek.AddDays(i);
-                if (targetDate == _selectedDate.Date) continue;
+                if (targetDate == selected) continue;
 
-                var existingCompletions = await _database.GetHabitCompletionsForDateAsync(targetDate);
-                var existingHabitIds = existingCompletions.Select(c => c.HabitId).ToList();
-
+                var existingHabitIds = (await _database.GetHabitCompletionsForDateAsync(targetDate))
+                    .Select(c => c.HabitId).ToHashSet();
                 var toAdd = currentCompletions.Where(c => !existingHabitIds.Contains(c.HabitId)).ToList();
                 foreach (var completion in toAdd)
-                {
-                    await _database.SaveHabitCompletionAsync(new HabitCompletion
-                    {
-                        HabitId = completion.HabitId,
-                        CreatedDate = DateTime.Now,
-                        DueDate = targetDate,
-                        CompletedDate = null
-                    });
-                }
+                    await _database.SaveHabitCompletionAsync(NewCompletion(completion.HabitId, targetDate));
                 if (toAdd.Count > 0) daysAdded++;
             }
 
+            LoadData();
             var successBuilder = new AlertDialog.Builder(Activity);
             successBuilder.SetMessage(string.Format(GetString(ResourceConstant.String.copy_week_success),
                 currentCompletions.Count, daysAdded));
@@ -491,21 +502,13 @@ namespace HabitTracker
             successBuilder.Show();
         }
 
-        private class DatePickerPositiveListener : Java.Lang.Object, IMaterialPickerOnPositiveButtonClickListener
+        private class DatePickerPositiveListener(Action<long> onSelection)
+            : Java.Lang.Object, IMaterialPickerOnPositiveButtonClickListener
         {
-            private readonly Action<long> _onSelection;
-
-            public DatePickerPositiveListener(Action<long> onSelection)
-            {
-                _onSelection = onSelection;
-            }
-
             public void OnPositiveButtonClick(Java.Lang.Object? selection)
             {
                 if (selection is Java.Lang.Long longSelection)
-                {
-                    _onSelection(longSelection.LongValue());
-                }
+                    onSelection(longSelection.LongValue());
             }
         }
     }
@@ -523,16 +526,14 @@ namespace HabitTracker
             public HabitCompletion? Completion;
         }
 
-        private readonly List<Habit> _habits;
-        private readonly List<HabitCompletion> _completions;
         private List<Row> _rows = [];
         private readonly Action<int> _onItemClick;
+        private readonly Action<int> _onRemove;
 
-        public TrackerAdapter(List<Habit> habits, List<HabitCompletion> completions, Action<int> onItemClick)
+        public TrackerAdapter(Action<int> onItemClick, Action<int> onRemove)
         {
-            _habits = habits;
-            _completions = completions;
             _onItemClick = onItemClick;
+            _onRemove = onRemove;
         }
 
         // Uncategorized habits come first without a header, then each category
@@ -558,15 +559,14 @@ namespace HabitTracker
             var newRows = BuildRows(newHabits, newCompletions);
             var diff = DiffUtil.CalculateDiff(new TrackerDiffCallback(_rows, newRows));
             _rows = newRows;
-            _habits.Clear();
-            _habits.AddRange(newHabits);
-            _completions.Clear();
-            _completions.AddRange(newCompletions);
             diff.DispatchUpdatesTo(this);
         }
 
         public HabitCompletion? GetCompletionAt(int position) =>
             position >= 0 && position < _rows.Count ? _rows[position].Completion : null;
+
+        public Habit? GetHabitAt(int position) =>
+            position >= 0 && position < _rows.Count ? _rows[position].Habit : null;
 
         private class TrackerDiffCallback(List<Row> oldRows, List<Row> newRows) : DiffUtil.Callback
         {
@@ -615,6 +615,12 @@ namespace HabitTracker
             trackerHolder.Checkbox.Checked = isCompleted;
 
             var notes = row.Completion.Notes;
+            var context = holder.ItemView.Context!;
+            // The checkbox is decorative (taps go to the row), so the row describes its state
+            holder.ItemView.ContentDescription = habit.Name + ", " + context.GetString(isCompleted
+                    ? ResourceConstant.String.a11y_completed
+                    : ResourceConstant.String.a11y_not_completed) +
+                (string.IsNullOrWhiteSpace(notes) ? "" : ", " + notes);
             if (!string.IsNullOrWhiteSpace(notes))
             {
                 trackerHolder.HabitNotes.Text = notes;
@@ -677,6 +683,15 @@ namespace HabitTracker
             
             holder.Checkbox.Clickable = false;
             holder.Checkbox.Focusable = false;
+            holder.Checkbox.ImportantForAccessibility = ImportantForAccessibility.No;
+
+            // TalkBack alternative to swipe-left (tap already toggles completion)
+            A11y.AddAction(view, parent.Context!.GetString(ResourceConstant.String.remove_from_day), () =>
+            {
+                if (holder.BindingAdapterPosition == RecyclerView.NoPosition) return false;
+                _onRemove(holder.BindingAdapterPosition);
+                return true;
+            });
 
             return holder;
         }

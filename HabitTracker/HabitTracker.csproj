@@ -7,9 +7,11 @@
         <OutputType>Exe</OutputType>
         <Nullable>enable</Nullable>
         <ImplicitUsings>enable</ImplicitUsings>
-        <ApplicationId>HabitTracker</ApplicationId>
-        <ApplicationVersion>1</ApplicationVersion>
-        <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
+        <!-- Play Store package name: reverse-domain, permanent once published -->
+        <ApplicationId>com.b0ran0v.habittracker</ApplicationId>
+        <!-- Bump ApplicationVersion (integer versionCode) on every release -->
+        <ApplicationVersion>2</ApplicationVersion>
+        <ApplicationDisplayVersion>1.1</ApplicationDisplayVersion>
         <AssemblyName>HabitTracker</AssemblyName>
     </PropertyGroup>
     <PropertyGroup Condition=" '$(Configuration)' == 'Debug' ">
@@ -26,7 +28,9 @@
     </ItemGroup>
     <ItemGroup>
         <PackageReference Include="sqlite-net-pcl" Version="1.9.172" />
-        <PackageReference Include="SQLitePCLRaw.bundle_green" Version="2.1.10" />
+        <PackageReference Include="SQLitePCLRaw.bundle_green" Version="2.1.11" />
+        <!-- Pin the native SQLite build past GHSA-2m69-gcr7-jv3q (bundle_green pulls a vulnerable one) -->
+        <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.android" Version="2.1.14" />
         <PackageReference Include="Xamarin.AndroidX.AppCompat" Version="1.6.1.7" />
         <PackageReference Include="Xamarin.Google.Android.Material" Version="1.10.0.1" />
     </ItemGroup>

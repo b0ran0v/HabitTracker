@@ -12,13 +12,13 @@ namespace HabitTracker;
 public class HabitWidgetProvider : AppWidgetProvider
 {
     private const int MaxListedHabits = 5;
-    private static Database? _widgetDatabase;
 
-    // The widget or reminder receiver may run before MainActivity ever creates SharedDatabase
-    internal static Database GetDatabase() =>
-        MainActivity.SharedDatabase ??
-        (_widgetDatabase ??= new Database(Path.Combine(
-            System.Environment.GetFolderPath(System.Environment.SpecialFolder.Personal), "habits.db")));
+    // First widget placed: make sure the midnight refresh is armed
+    public override void OnEnabled(Context? context)
+    {
+        base.OnEnabled(context);
+        if (context != null) DayChangeReceiver.Schedule(context);
+    }
 
     public override void OnUpdate(Context? context, AppWidgetManager? appWidgetManager, int[]? appWidgetIds)
     {
@@ -33,7 +33,9 @@ public class HabitWidgetProvider : AppWidgetProvider
     {
         try
         {
-            var database = GetDatabase();
+            var database = Database.Shared;
+            // Scheduled habits show up even if the app hasn't been opened today
+            await database.EnsureScheduledCompletionsAsync(DateTime.Today);
             var completions = await database.GetHabitCompletionsForDateAsync(DateTime.Today);
             var habits = await database.GetAllHabitsAsync();
 
@@ -87,9 +89,8 @@ public class HabitWidgetProvider : AppWidgetProvider
             views.SetViewVisibility(ResourceConstant.Id.widget_habit_list, Android.Views.ViewStates.Visible);
         }
 
-        var launchIntent = new Intent(context, typeof(MainActivity));
-        launchIntent.SetFlags(ActivityFlags.NewTask | ActivityFlags.ClearTop);
-        var pendingIntent = PendingIntent.GetActivity(context, 0, launchIntent,
+        // Deep-links to today's Tracker regardless of the tab that was last open
+        var pendingIntent = PendingIntent.GetActivity(context, 0, MainActivity.CreateOpenTrackerIntent(context),
             PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent);
         views.SetOnClickPendingIntent(ResourceConstant.Id.widget_root, pendingIntent);
 

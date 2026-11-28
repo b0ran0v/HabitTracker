@@ -46,6 +46,20 @@
             style="@style/Widget.MaterialComponents.Button.OutlinedButton"
             android:layout_marginBottom="12dp"/>
 
+        <TextView
+            android:id="@+id/notification_warning"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:padding="12dp"
+            android:background="@drawable/card_background"
+            android:text="@string/notification_warning"
+            android:textColor="@color/colorDelete"
+            android:textSize="14sp"
+            android:clickable="true"
+            android:focusable="true"
+            android:visibility="gone" />
+
         <com.google.android.material.button.MaterialButton
             android:id="@+id/daily_reminder_button"
             android:layout_width="match_parent"

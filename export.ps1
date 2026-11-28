@@ -8,7 +8,7 @@ dotnet publish "$root\HabitTracker\HabitTracker.csproj" -c Release `
     -p:AndroidSigningKeyPass=habittracker123 `
     -p:AndroidSigningStorePass=habittracker123
 
-Copy-Item "$root\HabitTracker\bin\Release\net10.0-android\publish\HabitTracker.HabitTracker-Signed.apk" `
+Copy-Item "$root\HabitTracker\bin\Release\net10.0-android\publish\com.b0ran0v.habittracker-Signed.apk" `
     "$env:USERPROFILE\Desktop\HabitTracker.apk" -Force
 
 Get-Item "$env:USERPROFILE\Desktop\HabitTracker.apk" |

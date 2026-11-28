@@ -13,7 +13,8 @@ namespace HabitTracker;
 [Activity(Label = "@string/app_name", Theme = "@style/AppTheme", MainLauncher = true)]
 public class MainActivity : AppCompatActivity, NavigationBarView.IOnItemSelectedListener
 {
-    public static Database? SharedDatabase { get; private set; }
+    private const string ExtraOpenTab = "open_tab";
+    private const string TabTracker = "tracker";
 
     private BottomNavigationView? _navigation;
     private Database? _database;
@@ -76,19 +77,15 @@ public class MainActivity : AppCompatActivity, NavigationBarView.IOnItemSelected
     {
         ApplyPersistedNightMode();
 
-        // The database must exist before base.OnCreate: the FragmentManager restores
-        // fragments there, and their parameterless constructors read SharedDatabase.
-        var dbFolder = Environment.GetFolderPath(Environment.SpecialFolder.Personal);
-        Directory.CreateDirectory(dbFolder);
-        var dbPath = Path.Combine(dbFolder, "habits.db");
-        _database = new Database(dbPath);
-        SharedDatabase = _database;
+        // One process-wide connection, shared with the widget and receivers. Activity
+        // recreation (theme/language change) reuses it instead of opening another.
+        _database = Database.Shared;
 
         base.OnCreate(savedInstanceState);
         SetContentView(ResourceConstant.Layout.activity_main);
 
-        // Alarms do not survive reboots or reinstalls; re-arm the daily reminder if enabled
-        ReminderReceiver.ScheduleFromPrefs(this);
+        // Alarms do not survive reboots or reinstalls; re-arm reminders and the midnight refresh
+        ReminderScheduler.RescheduleAll(this);
 
         _navigation = FindViewById<BottomNavigationView>(ResourceConstant.Id.bottom_navigation);
         if (_navigation == null) return;
@@ -111,6 +108,23 @@ public class MainActivity : AppCompatActivity, NavigationBarView.IOnItemSelected
         _navigation.SelectedItemId = ResourceConstant.Id.navigation_tracker;
 
         ShowOnboardingIfFirstRun();
+    }
+
+    // Widget and notification taps open the Tracker on today's date
+    public static Intent CreateOpenTrackerIntent(Context context)
+    {
+        var intent = new Intent(context, typeof(MainActivity));
+        intent.SetFlags(ActivityFlags.NewTask | ActivityFlags.ClearTop | ActivityFlags.SingleTop);
+        intent.PutExtra(ExtraOpenTab, TabTracker);
+        return intent;
+    }
+
+    protected override void OnNewIntent(Intent? intent)
+    {
+        base.OnNewIntent(intent);
+        if (intent?.GetStringExtra(ExtraOpenTab) != TabTracker || _navigation == null) return;
+        _navigation.SelectedItemId = ResourceConstant.Id.navigation_tracker;
+        _trackerFragment?.ShowDate(DateTime.Today);
     }
 
     private void ShowOnboardingIfFirstRun()

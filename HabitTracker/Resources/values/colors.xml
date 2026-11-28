@@ -27,4 +27,10 @@
     <color name="habitColor4">#FF5252</color> <!-- Red -->
     <color name="habitColor5">#26C6DA</color> <!-- Cyan -->
     <color name="habitColor6">#AB47BC</color> <!-- Purple -->
+
+    <!-- Home screen widget (overridden by Material You colors on API 31+) -->
+    <color name="widgetSurface">@color/surfaceColor</color>
+    <color name="widgetTextPrimary">@color/textColorPrimary</color>
+    <color name="widgetTextSecondary">@color/textColorSecondary</color>
+    <color name="widgetAccent">@color/colorPrimary</color>
 </resources>

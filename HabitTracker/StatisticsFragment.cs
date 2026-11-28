@@ -13,7 +13,7 @@ namespace HabitTracker
     public class StatisticsFragment(Database database) : Fragment
     {
         // Required by the FragmentManager when restoring state (e.g. after Activity.Recreate)
-        public StatisticsFragment() : this(MainActivity.SharedDatabase!) { }
+        public StatisticsFragment() : this(Database.Shared) { }
 
         private readonly Database _database = database;
         private TextView? _totalValue;

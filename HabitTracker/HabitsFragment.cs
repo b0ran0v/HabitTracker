@@ -1,4 +1,4 @@
-﻿using _Microsoft.Android.Resource.Designer;
+using _Microsoft.Android.Resource.Designer;
 using Android.Views;
 using HabitTracker.Data;
 using AndroidX.RecyclerView.Widget;
@@ -7,13 +7,15 @@ using Android.Util;
 using Google.Android.Material.TextField;
 using AlertDialog = Android.App.AlertDialog;
 using Android.Graphics.Drawables;
+using System.Globalization;
+using HabitTracker.Core;
 
 namespace HabitTracker
 {
     public class HabitsFragment(Database database) : AndroidX.Fragment.App.Fragment
     {
         // Required by the FragmentManager when restoring state (e.g. after Activity.Recreate)
-        public HabitsFragment() : this(MainActivity.SharedDatabase!) { }
+        public HabitsFragment() : this(Database.Shared) { }
 
         private RecyclerView? _recyclerView;
         private View? _emptyState;
@@ -43,38 +45,27 @@ namespace HabitTracker
             if (_recyclerView != null)
             {
                 _recyclerView.SetLayoutManager(new LinearLayoutManager(Activity));
-                _adapter = new HabitAdapter(_habits, holder =>
-                    _itemTouchHelper?.StartDrag(holder));
+                _adapter = new HabitAdapter(
+                    onStartDrag: holder => _itemTouchHelper?.StartDrag(holder),
+                    describe: DescribeHabit,
+                    onEdit: EditAt,
+                    onArchive: ArchiveAt,
+                    onMoveBy: (position, delta) =>
+                    {
+                        if (_adapter?.MoveItem(position, position + delta) != true) return false;
+                        PersistOrder();
+                        return true;
+                    });
                 _recyclerView.SetAdapter(_adapter);
-                
+
                 if (_recyclerView.GetItemAnimator() is SimpleItemAnimator animator)
                     animator.SupportsChangeAnimations = false;
 
                 var callback = new HabitSwipeCallback(
-                    onArchive: position => UiSafe.Run(Context, async () =>
-                    {
-                        var habit = _adapter?.GetHabitAt(position);
-                        if (habit == null) return;
-                        await _database.ArchiveHabitAsync(habit);
-                        Activity?.RunOnUiThread(() =>
-                        {
-                            if (Activity == null) return;
-                            _habits.Remove(habit);
-                            _adapter?.UpdateHabits(_habits);
-                            _emptyState?.Visibility = _habits.Count == 0 ? ViewStates.Visible : ViewStates.Gone;
-                        });
-                    }),
-                    onEdit: (position) =>
-                    {
-                        var habit = _adapter?.GetHabitAt(position);
-                        if (habit != null) ShowEditHabitDialog(habit);
-                    },
+                    onArchive: ArchiveAt,
+                    onEdit: EditAt,
                     onMove: (fromPos, toPos) => _adapter?.MoveItem(fromPos, toPos) ?? false,
-                    onDragEnd: () => UiSafe.Run(Context, async () =>
-                    {
-                        if (_adapter == null) return;
-                        await _database.UpdateHabitSortOrdersAsync(_adapter.GetHabitsInDisplayOrder());
-                    }),
+                    onDragEnd: PersistOrder,
                     context: Context,
                     resetSwipe: ResetSwipeState);
 
@@ -83,7 +74,7 @@ namespace HabitTracker
             }
 
             if (_addButton != null)
-                _addButton.Click += (_, _) => ShowAddHabitDialog();
+                _addButton.Click += (_, _) => ShowHabitDialog(null);
 
             if (_manageCategoriesButton != null)
                 _manageCategoriesButton.Click += (_, _) => ShowCategoriesDialog();
@@ -101,7 +92,7 @@ namespace HabitTracker
             base.OnHiddenChanged(hidden);
             if (!hidden) LoadHabits();
         }
-        
+
         private void ResetSwipeState()
         {
             if (_recyclerView == null || _itemTouchHelper == null) return;
@@ -114,6 +105,63 @@ namespace HabitTracker
                 child.TranslationX = 0f; child.TranslationY = 0f;
             }
         }
+
+        private CultureInfo GetCurrentCulture()
+        {
+            var lang = Activity?.GetSharedPreferences("HabitTrackerPrefs", FileCreationMode.Private)
+                ?.GetString("app_language", null);
+            try { return lang != null ? new CultureInfo(lang) : CultureInfo.CurrentCulture; }
+            catch { return CultureInfo.CurrentCulture; }
+        }
+
+        private string DescribeSchedule(int mask) => HabitSchedule.Describe(mask, GetCurrentCulture(),
+            GetString(ResourceConstant.String.schedule_every_day),
+            GetString(ResourceConstant.String.schedule_weekdays),
+            GetString(ResourceConstant.String.schedule_none));
+
+        // Subtitle for a habit row: "Weekdays · 07:30", or null when neither is set
+        private string? DescribeHabit(Habit habit)
+        {
+            if (!IsAdded) return null;
+            var parts = new List<string>();
+            if (habit.ScheduleDays != HabitSchedule.None) parts.Add(DescribeSchedule(habit.ScheduleDays));
+            if (habit.ReminderMinutes is { } minutes) parts.Add("⏰ " + DateMath.FormatMinutes(minutes));
+            return parts.Count == 0 ? null : string.Join(" · ", parts);
+        }
+
+        // Anything that changes habits may change which reminder times are needed
+        private void AfterHabitsChanged()
+        {
+            ReminderScheduler.SyncHabitReminders(Context);
+            if (Context != null) HabitWidgetProvider.RequestUpdate(Context);
+            LoadHabits();
+        }
+
+        private void EditAt(int position)
+        {
+            var habit = _adapter?.GetHabitAt(position);
+            if (habit != null) ShowHabitDialog(habit);
+        }
+
+        private void ArchiveAt(int position) => UiSafe.Run(Context, async () =>
+        {
+            var habit = _adapter?.GetHabitAt(position);
+            if (habit == null) return;
+            await _database.ArchiveHabitAsync(habit);
+            AfterHabitsChanged();
+            UiSafe.ShowUndo(this, string.Format(GetString(ResourceConstant.String.habit_archived), habit.Name),
+                async () =>
+                {
+                    await _database.UnarchiveHabitAsync(habit);
+                    AfterHabitsChanged();
+                });
+        });
+
+        private void PersistOrder() => UiSafe.Run(Context, async () =>
+        {
+            if (_adapter == null) return;
+            await _database.UpdateHabitSortOrdersAsync(_adapter.GetHabitsInDisplayOrder());
+        });
 
         private void LoadHabits() => UiSafe.Run(Context, LoadHabitsAsync);
 
@@ -152,13 +200,10 @@ namespace HabitTracker
                 actionBuilder.SetPositiveButton(GetString(ResourceConstant.String.restore), (_, _) => UiSafe.Run(Context, async () =>
                 {
                     await _database.UnarchiveHabitAsync(selected);
-                    LoadHabits();
+                    AfterHabitsChanged();
                 }));
-                actionBuilder.SetNegativeButton(GetString(ResourceConstant.String.delete_permanently), (_, _) => UiSafe.Run(Context, async () =>
-                {
-                    await _database.DeleteHabitAsync(selected);
-                    await _database.DeleteHabitCompletionsForHabitAsync(selected.Id);
-                }));
+                actionBuilder.SetNegativeButton(GetString(ResourceConstant.String.delete_permanently), (_, _) =>
+                    ConfirmDeleteHabitPermanently(selected));
                 actionBuilder.SetNeutralButton(GetString(ResourceConstant.String.cancel), (_, _) => { });
                 actionBuilder.Show();
             });
@@ -166,196 +211,281 @@ namespace HabitTracker
             builder.Show();
         }
 
-        private void ShowAddHabitDialog() => UiSafe.Run(Context, ShowAddHabitDialogAsync);
-
-        private async Task ShowAddHabitDialogAsync()
+        // Permanent deletion cannot be undone, so it always asks first
+        private void ConfirmDeleteHabitPermanently(Habit habit)
         {
-            if (Activity == null)
-            {
-                return;
-            }
+            if (Activity == null) return;
+            new AlertDialog.Builder(Activity)
+                .SetTitle(GetString(ResourceConstant.String.delete_habit_title))
+                ?.SetMessage(string.Format(GetString(ResourceConstant.String.delete_habit_message), habit.Name))
+                ?.SetPositiveButton(GetString(ResourceConstant.String.delete), (_, _) => UiSafe.Run(Context, async () =>
+                {
+                    await _database.DeleteHabitPermanentlyAsync(habit);
+                    AfterHabitsChanged();
+                }))
+                ?.SetNegativeButton(GetString(ResourceConstant.String.cancel), (_, _) => { })
+                ?.Show();
+        }
+
+        private void ShowHabitDialog(Habit? existing) =>
+            UiSafe.Run(Context, () => ShowHabitDialogAsync(existing));
+
+        // One dialog for both adding (existing == null) and editing a habit
+        private async Task ShowHabitDialogAsync(Habit? existing)
+        {
+            if (Activity == null) return;
 
             var dialogView = LayoutInflater.From(Activity)?.Inflate(ResourceConstant.Layout.dialog_add_habit, null);
-            var input = dialogView?.FindViewById<TextInputEditText>(ResourceConstant.Id.habit_name_input);
-            var inputLayout = dialogView?.FindViewById<TextInputLayout>(ResourceConstant.Id.habit_name_layout);
-            var categoryInput = dialogView?.FindViewById<AutoCompleteTextView>(ResourceConstant.Id.habit_category_input);
-            var getSelectedCategoryId = await SetupCategoryDropdownAsync(categoryInput, 0);
+            if (dialogView == null) return;
+            var titleView = dialogView.FindViewById<TextView>(ResourceConstant.Id.dialog_title);
+            var input = dialogView.FindViewById<TextInputEditText>(ResourceConstant.Id.habit_name_input);
+            var inputLayout = dialogView.FindViewById<TextInputLayout>(ResourceConstant.Id.habit_name_layout);
+            var categoryInput = dialogView.FindViewById<AutoCompleteTextView>(ResourceConstant.Id.habit_category_input);
+            var getSelectedCategoryId = await SetupCategoryDropdownAsync(categoryInput, existing?.CategoryId ?? 0);
 
-            var selectedColorHex = "#5C6BC0"; // Default
-            var colorOptions = new[]
+            if (existing != null)
             {
-                new { Id = ResourceConstant.Id.color_option_1, Hex = "#5C6BC0" },
-                new { Id = ResourceConstant.Id.color_option_2, Hex = "#66BB6A" },
-                new { Id = ResourceConstant.Id.color_option_3, Hex = "#FFA726" },
-                new { Id = ResourceConstant.Id.color_option_4, Hex = "#FF5252" },
-                new { Id = ResourceConstant.Id.color_option_5, Hex = "#26C6DA" },
-                new { Id = ResourceConstant.Id.color_option_6, Hex = "#AB47BC" }
-            };
-
-            var views = new List<View>();
-            foreach (var option in colorOptions)
-            {
-                var v = dialogView?.FindViewById<View>(option.Id);
-                if (v == null) continue;
-                views.Add(v);
-                // Initial highlight for default
-                if (option.Hex == selectedColorHex)
+                titleView?.Text = GetString(ResourceConstant.String.edit_habit);
+                if (input != null)
                 {
-                    v.Alpha = 1.0f;
-                    v.ScaleX = 1.2f;
-                    v.ScaleY = 1.2f;
+                    input.Text = existing.Name;
+                    input.SetSelection(existing.Name.Length);
                 }
-                else
-                {
-                    v.Alpha = 0.6f;
-                }
-
-                v.Click += (_, _) =>
-                {
-                    selectedColorHex = option.Hex;
-                    foreach (var otherV in views)
-                    {
-                        otherV.Alpha = 0.6f;
-                        otherV.ScaleX = 1.0f;
-                        otherV.ScaleY = 1.0f;
-                    }
-                    v.Alpha = 1.0f;
-                    v.ScaleX = 1.2f;
-                    v.ScaleY = 1.2f;
-                };
             }
+
+            var getColor = SetupColorPicker(dialogView, existing?.ColorHex ?? HabitPalette.Default);
+            var getSchedule = SetupSchedulePicker(dialogView, existing?.ScheduleDays ?? HabitSchedule.None);
+            var getReminder = SetupReminderPicker(dialogView, existing?.ReminderMinutes);
 
             var builder = new AlertDialog.Builder(Activity);
             builder.SetView(dialogView);
-            builder.SetPositiveButton(GetString(ResourceConstant.String.add), (IDialogInterfaceOnClickListener?)null);
+            builder.SetPositiveButton(GetString(existing == null ? ResourceConstant.String.add : ResourceConstant.String.save),
+                (IDialogInterfaceOnClickListener?)null);
             builder.SetNegativeButton(GetString(ResourceConstant.String.cancel), (_, _) => { });
 
             var dialog = builder.Create();
             if (dialog == null) return;
             dialog.Show();
 
+            // Positive button is wired after Show so validation can keep the dialog open
             dialog.GetButton((int)DialogButtonType.Positive)?.Click += (_, _) => UiSafe.Run(Context, async () =>
             {
-                var habitName = input?.Text;
+                var habitName = input?.Text?.Trim();
                 if (string.IsNullOrWhiteSpace(habitName))
                 {
                     inputLayout?.Error = GetString(ResourceConstant.String.enter_habit_name_error);
                     return;
                 }
 
-                var habit = new Habit
+                if (existing == null)
                 {
-                    Name = habitName,
-                    ColorHex = selectedColorHex,
-                    CategoryId = getSelectedCategoryId()
-                };
-                await _database.SaveHabitAsync(habit);
-                LoadHabits();
+                    await _database.SaveHabitAsync(new Habit
+                    {
+                        Name = habitName,
+                        ColorHex = getColor(),
+                        CategoryId = getSelectedCategoryId(),
+                        ScheduleDays = getSchedule(),
+                        ReminderMinutes = getReminder()
+                    });
+                }
+                else
+                {
+                    await _database.UpdateHabitAsync(new Habit
+                    {
+                        Id = existing.Id,
+                        Name = habitName,
+                        ColorHex = getColor(),
+                        SortOrder = existing.SortOrder,
+                        IsArchived = existing.IsArchived,
+                        CategoryId = getSelectedCategoryId(),
+                        ScheduleDays = getSchedule(),
+                        ReminderMinutes = getReminder()
+                    });
+                }
+                AfterHabitsChanged();
                 dialog.Dismiss();
             });
         }
 
-        private void ShowEditHabitDialog(Habit habit) =>
-            UiSafe.Run(Context, () => ShowEditHabitDialogAsync(habit));
+        private int Dp(float value) =>
+            (int)TypedValue.ApplyDimension(ComplexUnitType.Dip, value, Resources.DisplayMetrics);
 
-        private async Task ShowEditHabitDialogAsync(Habit habit)
+        private Android.Graphics.Color ResColor(int id) =>
+            new(AndroidX.Core.Content.ContextCompat.GetColor(RequireContext(), id));
+
+        // Builds the swatch grid from HabitPalette; returns a getter for the chosen hex
+        private Func<string> SetupColorPicker(View dialogView, string currentHex)
         {
-            if (Activity == null)
-            {
-                return;
-            }
+            var selectedHex = currentHex;
+            var grid = dialogView.FindViewById<GridLayout>(ResourceConstant.Id.color_selection_grid);
+            if (grid == null) return () => selectedHex;
 
-            var dialogView = LayoutInflater.From(Activity)?.Inflate(ResourceConstant.Layout.dialog_add_habit, null);
-            var titleView = dialogView?.FindViewById<TextView>(ResourceConstant.Id.dialog_title);
-            var input = dialogView?.FindViewById<TextInputEditText>(ResourceConstant.Id.habit_name_input);
-            var inputLayout = dialogView?.FindViewById<TextInputLayout>(ResourceConstant.Id.habit_name_layout);
-            var categoryInput = dialogView?.FindViewById<AutoCompleteTextView>(ResourceConstant.Id.habit_category_input);
-            var getSelectedCategoryId = await SetupCategoryDropdownAsync(categoryInput, habit.CategoryId);
-
-            // Pre-fill with existing habit data
-            titleView?.Text = GetString(ResourceConstant.String.edit_habit);
-            if (input != null)
+            var palette = HabitPalette.WithCurrent(currentHex);
+            var swatches = new List<(View View, string Hex)>();
+            for (var i = 0; i < palette.Count; i++)
             {
-                input.Text = habit.Name;
-                input.SetSelection(habit.Name.Length);
-            }
-
-            var selectedColorHex = habit.ColorHex;
-            var colorOptions = new[]
-            {
-                new { Id = ResourceConstant.Id.color_option_1, Hex = "#5C6BC0" },
-                new { Id = ResourceConstant.Id.color_option_2, Hex = "#66BB6A" },
-                new { Id = ResourceConstant.Id.color_option_3, Hex = "#FFA726" },
-                new { Id = ResourceConstant.Id.color_option_4, Hex = "#FF5252" },
-                new { Id = ResourceConstant.Id.color_option_5, Hex = "#26C6DA" },
-                new { Id = ResourceConstant.Id.color_option_6, Hex = "#AB47BC" }
-            };
-
-            var views = new List<View>();
-            foreach (var option in colorOptions)
-            {
-                var v = dialogView?.FindViewById<View>(option.Id);
-                if (v == null) continue;
-                views.Add(v);
-                // Highlight the habit's current color
-                if (option.Hex == selectedColorHex)
+                var hex = palette[i];
+                var swatch = new View(Activity)
                 {
-                    v.Alpha = 1.0f;
-                    v.ScaleX = 1.2f;
-                    v.ScaleY = 1.2f;
-                }
-                else
-                {
-                    v.Alpha = 0.6f;
-                    v.ScaleX = 1.0f;
-                    v.ScaleY = 1.0f;
-                }
-
-                v.Click += (_, _) =>
-                {
-                    selectedColorHex = option.Hex;
-                    foreach (var otherV in views)
+                    Clickable = true,
+                    Focusable = true,
+                    LayoutParameters = new GridLayout.LayoutParams
                     {
-                        otherV.Alpha = 0.6f;
-                        otherV.ScaleX = 1.0f;
-                        otherV.ScaleY = 1.0f;
+                        Width = Dp(36), Height = Dp(36),
+                        LeftMargin = Dp(5), RightMargin = Dp(5), TopMargin = Dp(5), BottomMargin = Dp(5)
                     }
-                    v.Alpha = 1.0f;
-                    v.ScaleX = 1.2f;
-                    v.ScaleY = 1.2f;
                 };
-            }
-
-            var builder = new AlertDialog.Builder(Activity);
-            builder.SetView(dialogView);
-            builder.SetPositiveButton(GetString(ResourceConstant.String.save), (IDialogInterfaceOnClickListener?)null);
-            builder.SetNegativeButton(GetString(ResourceConstant.String.cancel), (_, _) => { });
-
-            var dialog = builder.Create();
-            if (dialog == null) return;
-            dialog.Show();
-
-            dialog.GetButton((int)DialogButtonType.Positive)?.Click += (_, _) => UiSafe.Run(Context, async () =>
-            {
-                var habitName = input?.Text;
-                if (string.IsNullOrWhiteSpace(habitName))
+                var circle = new GradientDrawable();
+                circle.SetShape(ShapeType.Oval);
+                try { circle.SetColor(Android.Graphics.Color.ParseColor(hex)); }
+                catch { circle.SetColor(ResColor(ResourceConstant.Color.colorPrimary)); }
+                swatch.Background = circle;
+                swatch.Click += (_, _) =>
                 {
-                    inputLayout?.Error = GetString(ResourceConstant.String.enter_habit_name_error);
+                    selectedHex = hex;
+                    foreach (var (view, viewHex) in swatches) Highlight(view, viewHex);
+                };
+                swatches.Add((swatch, hex));
+                grid.AddView(swatch);
+            }
+            foreach (var (view, hex) in swatches) Highlight(view, hex);
+            return () => selectedHex;
+
+            void Highlight(View view, string hex)
+            {
+                var isSelected = string.Equals(hex, selectedHex, StringComparison.OrdinalIgnoreCase);
+                view.Alpha = isSelected ? 1f : 0.55f;
+                view.ScaleX = view.ScaleY = isSelected ? 1.2f : 1f;
+                var position = swatches.FindIndex(s => s.View == view) + 1;
+                view.ContentDescription = string.Format(GetString(ResourceConstant.String.color_option_description),
+                    position, swatches.Count) + (isSelected ? ", " + GetString(ResourceConstant.String.a11y_selected) : "");
+            }
+        }
+
+        // Seven Monday-first day toggles plus an "Every day" shortcut; returns the bitmask getter
+        private Func<int> SetupSchedulePicker(View dialogView, int initialMask)
+        {
+            var mask = initialMask;
+            var container = dialogView.FindViewById<LinearLayout>(ResourceConstant.Id.schedule_days_container);
+            var summary = dialogView.FindViewById<TextView>(ResourceConstant.Id.schedule_summary);
+            var everyDay = dialogView.FindViewById<Button>(ResourceConstant.Id.schedule_every_day_button);
+            if (container == null) return () => mask;
+
+            var culture = GetCurrentCulture();
+            var toggles = new List<(TextView View, DayOfWeek Day)>();
+            foreach (var day in HabitSchedule.MondayFirst)
+            {
+                var abbreviation = culture.DateTimeFormat.AbbreviatedDayNames[(int)day].TrimEnd('.');
+                var toggle = new TextView(Activity)
+                {
+                    Text = abbreviation.Length > 2 ? abbreviation[..2] : abbreviation,
+                    Gravity = GravityFlags.Center,
+                    TextSize = 13,
+                    Clickable = true,
+                    Focusable = true,
+                    LayoutParameters = new LinearLayout.LayoutParams(0, Dp(38), 1f) { LeftMargin = Dp(2), RightMargin = Dp(2) }
+                };
+                toggle.Click += (_, _) =>
+                {
+                    mask = HabitSchedule.Toggle(mask, day);
+                    Render();
+                };
+                toggles.Add((toggle, day));
+                container.AddView(toggle);
+            }
+            if (everyDay != null)
+                everyDay.Click += (_, _) =>
+                {
+                    mask = mask == HabitSchedule.EveryDay ? HabitSchedule.None : HabitSchedule.EveryDay;
+                    Render();
+                };
+            Render();
+            return () => mask;
+
+            void Render()
+            {
+                var primary = ResColor(ResourceConstant.Color.colorPrimary);
+                foreach (var (view, day) in toggles)
+                {
+                    var on = HabitSchedule.IsScheduledOn(mask, day);
+                    var shape = new GradientDrawable();
+                    shape.SetShape(ShapeType.Oval);
+                    if (on) shape.SetColor(primary);
+                    else shape.SetStroke(Dp(1), ResColor(ResourceConstant.Color.dividerColor));
+                    view.Background = shape;
+                    view.SetTextColor(on ? Android.Graphics.Color.White : ResColor(ResourceConstant.Color.textColorPrimary));
+                    view.ContentDescription = culture.DateTimeFormat.GetDayName(day) + ", " +
+                        GetString(on ? ResourceConstant.String.a11y_selected : ResourceConstant.String.a11y_not_selected);
+                }
+                everyDay?.Text = GetString(mask == HabitSchedule.EveryDay
+                    ? ResourceConstant.String.schedule_clear
+                    : ResourceConstant.String.schedule_every_day);
+                summary?.Text = mask == HabitSchedule.None
+                    ? GetString(ResourceConstant.String.schedule_hint_none)
+                    : string.Format(GetString(ResourceConstant.String.schedule_hint), DescribeSchedule(mask));
+            }
+        }
+
+        // "Reminder: none" → time picker; "Reminder: 07:30" → change or remove
+        private Func<int?> SetupReminderPicker(View dialogView, int? initialMinutes)
+        {
+            var minutes = initialMinutes;
+            var button = dialogView.FindViewById<Button>(ResourceConstant.Id.habit_reminder_button);
+            if (button == null) return () => minutes;
+
+            Render();
+            button.Click += (_, _) =>
+            {
+                if (minutes == null)
+                {
+                    PickTime();
                     return;
                 }
+                new AlertDialog.Builder(Activity)
+                    .SetItems([GetString(ResourceConstant.String.reminder_change_time),
+                        GetString(ResourceConstant.String.habit_reminder_remove)], (_, e) =>
+                    {
+                        if (e.Which == 0) PickTime();
+                        else
+                        {
+                            minutes = null;
+                            Render();
+                        }
+                    })
+                    ?.Show();
+            };
+            return () => minutes;
 
-                await _database.UpdateHabitAsync(new Habit
+            void PickTime()
+            {
+                var current = minutes ?? 8 * 60;
+                new TimePickerDialog(RequireContext(), (_, e) =>
                 {
-                    Id = habit.Id,
-                    Name = habitName,
-                    ColorHex = selectedColorHex,
-                    SortOrder = habit.SortOrder,
-                    IsArchived = habit.IsArchived,
-                    CategoryId = getSelectedCategoryId()
-                });
-                LoadHabits();
-                dialog.Dismiss();
-            });
+                    minutes = e.HourOfDay * 60 + e.Minute;
+                    Render();
+                    WarnIfNotificationsBlocked();
+                }, current / 60, current % 60, Android.Text.Format.DateFormat.Is24HourFormat(Activity)).Show();
+            }
+
+            void Render() => button.Text = minutes is { } m
+                ? string.Format(GetString(ResourceConstant.String.habit_reminder_at), DateMath.FormatMinutes(m))
+                : GetString(ResourceConstant.String.habit_reminder_none);
+        }
+
+        private void WarnIfNotificationsBlocked()
+        {
+            if (Activity == null) return;
+#pragma warning disable CA1416, CS0618
+            if (Android.OS.Build.VERSION.SdkInt >= Android.OS.BuildVersionCodes.Tiramisu &&
+                Activity.CheckSelfPermission(Android.Manifest.Permission.PostNotifications)
+                    != Android.Content.PM.Permission.Granted)
+            {
+                RequestPermissions([Android.Manifest.Permission.PostNotifications], 1004);
+                return;
+            }
+#pragma warning restore CA1416, CS0618
+            if (!ReminderScheduler.NotificationsAllowed(Activity))
+                Toast.MakeText(Activity, GetString(ResourceConstant.String.notifications_blocked), ToastLength.Long)?.Show();
         }
 
         private void ShowCategoriesDialog() => UiSafe.Run(Context, ShowCategoriesDialogAsync);
@@ -364,20 +494,24 @@ namespace HabitTracker
         {
             if (Activity == null) return;
             var categories = await _database.GetCategoriesAsync();
+            var counts = await _database.GetCategoryHabitCountsAsync();
 
             var builder = new AlertDialog.Builder(Activity);
             builder.SetTitle(GetString(ResourceConstant.String.categories));
             if (categories.Count == 0)
                 builder.SetMessage(GetString(ResourceConstant.String.no_categories));
             else
-                builder.SetItems(categories.Select(c => c.Name).ToArray(),
+                builder.SetItems(categories
+                        .Select(c => $"{c.Name} ({counts.GetValueOrDefault(c.Id)})")
+                        .ToArray(),
                     (_, e) => ShowCategoryDetailDialog(categories[e.Which]));
             builder.SetPositiveButton(GetString(ResourceConstant.String.new_category), (_, _) =>
-                ShowNewCategoryDialog(name => UiSafe.Run(Context, async () =>
-                {
-                    await _database.GetOrCreateCategoryAsync(name);
-                    await ShowCategoriesDialogAsync();
-                })));
+                ShowCategoryNameDialog(GetString(ResourceConstant.String.new_category_title), null,
+                    name => UiSafe.Run(Context, async () =>
+                    {
+                        await _database.GetOrCreateCategoryAsync(name);
+                        await ShowCategoriesDialogAsync();
+                    })));
             builder.SetNegativeButton(GetString(ResourceConstant.String.cancel), (_, _) => { });
             builder.Show();
         }
@@ -399,28 +533,57 @@ namespace HabitTracker
                 builder.SetMessage(GetString(ResourceConstant.String.no_habits_in_category));
             else
                 builder.SetItems(habitsInCategory.Select(h => h.Name).ToArray(), (_, _) => { });
-            builder.SetPositiveButton(GetString(ResourceConstant.String.delete), (_, _) =>
+            builder.SetPositiveButton(GetString(ResourceConstant.String.rename), (_, _) =>
+                ShowCategoryNameDialog(GetString(ResourceConstant.String.rename_category_title), category.Name,
+                    name => UiSafe.Run(Context, async () =>
+                    {
+                        await _database.RenameCategoryAsync(category, name);
+                        AfterHabitsChanged();
+                        await ShowCategoriesDialogAsync();
+                    })));
+            builder.SetNeutralButton(GetString(ResourceConstant.String.delete), (_, _) =>
                 ConfirmDeleteCategory(category, habitsInCategory.Count));
             builder.SetNegativeButton(GetString(ResourceConstant.String.cancel), (_, _) => { });
             builder.Show();
         }
 
+        // Deleting a category keeps its habits (they become uncategorized). Removing the
+        // habits too is a separate, explicitly confirmed choice because it erases history.
         private void ConfirmDeleteCategory(Category category, int habitCount)
         {
             if (Activity == null) return;
             var builder = new AlertDialog.Builder(Activity);
             builder.SetTitle(GetString(ResourceConstant.String.delete_category_title));
-            builder.SetMessage(string.Format(
-                GetString(ResourceConstant.String.delete_category_message), category.Name, habitCount));
-            builder.SetPositiveButton(GetString(ResourceConstant.String.delete), (_, _) => UiSafe.Run(Context, async () =>
+            if (habitCount == 0)
             {
-                await _database.DeleteCategoryAsync(category);
-                if (Context != null) HabitWidgetProvider.RequestUpdate(Context);
-                LoadHabits();
-            }));
+                builder.SetMessage(string.Format(GetString(ResourceConstant.String.delete_empty_category_message), category.Name));
+                builder.SetPositiveButton(GetString(ResourceConstant.String.delete), (_, _) => DeleteCategory(category, false));
+            }
+            else
+            {
+                builder.SetMessage(string.Format(GetString(ResourceConstant.String.delete_category_message),
+                    category.Name, habitCount));
+                builder.SetPositiveButton(GetString(ResourceConstant.String.delete_category_keep_habits),
+                    (_, _) => DeleteCategory(category, false));
+                builder.SetNeutralButton(GetString(ResourceConstant.String.delete_category_with_habits), (_, _) =>
+                    new AlertDialog.Builder(Activity)
+                        .SetTitle(GetString(ResourceConstant.String.delete_category_with_habits))
+                        ?.SetMessage(string.Format(GetString(ResourceConstant.String.delete_category_with_habits_message),
+                            habitCount, category.Name))
+                        ?.SetPositiveButton(GetString(ResourceConstant.String.delete_permanently),
+                            (_, _) => DeleteCategory(category, true))
+                        ?.SetNegativeButton(GetString(ResourceConstant.String.cancel), (_, _) => { })
+                        ?.Show());
+            }
             builder.SetNegativeButton(GetString(ResourceConstant.String.cancel), (_, _) => { });
             builder.Show();
         }
+
+        private void DeleteCategory(Category category, bool deleteHabits) => UiSafe.Run(Context, async () =>
+        {
+            await _database.DeleteCategoryAsync(category, deleteHabits);
+            AfterHabitsChanged();
+        });
 
         // Binds the category dropdown: "No category", saved categories, and a final
         // "+ New category…" entry that opens a naming dialog. Returns a getter for
@@ -434,7 +597,7 @@ namespace HabitTracker
             var noCategoryText = GetString(ResourceConstant.String.no_category);
 
             UpdateField();
-            
+
             categoryInput.Focusable = false;
             categoryInput.FocusableInTouchMode = false;
             categoryInput.Adapter = null;
@@ -484,18 +647,19 @@ namespace HabitTracker
                     else if (e.Which == categories.Count + 1)
                     {
                         dialog?.Dismiss();
-                        ShowNewCategoryDialog(name => UiSafe.Run(Context, async () =>
-                        {
-                            var category = await _database.GetOrCreateCategoryAsync(name);
-                            if (categories.All(c => c.Id != category.Id))
+                        ShowCategoryNameDialog(GetString(ResourceConstant.String.new_category_title), null,
+                            name => UiSafe.Run(Context, async () =>
                             {
-                                categories.Add(category);
-                                categories = categories
-                                    .OrderBy(c => c.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
-                            }
-                            selectedId = category.Id;
-                            UpdateField();
-                        }));
+                                var category = await _database.GetOrCreateCategoryAsync(name);
+                                if (categories.All(c => c.Id != category.Id))
+                                {
+                                    categories.Add(category);
+                                    categories = categories
+                                        .OrderBy(c => c.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+                                }
+                                selectedId = category.Id;
+                                UpdateField();
+                            }));
                     }
                     else
                     {
@@ -514,7 +678,7 @@ namespace HabitTracker
             public void OnClick(View? v) => action();
         }
 
-        private void ShowNewCategoryDialog(Action<string> onCreated)
+        private void ShowCategoryNameDialog(string title, string? initialName, Action<string> onConfirmed)
         {
             if (Activity == null) return;
             var input = new EditText(Activity)
@@ -525,14 +689,19 @@ namespace HabitTracker
             input.SetSingleLine();
             input.SetFilters([new Android.Text.InputFilterLengthFilter(30)]);
             input.SetPadding(48, 24, 48, 24);
+            if (initialName != null)
+            {
+                input.Text = initialName;
+                input.SetSelection(initialName.Length);
+            }
 
             var builder = new AlertDialog.Builder(Activity);
-            builder.SetTitle(GetString(ResourceConstant.String.new_category_title));
+            builder.SetTitle(title);
             builder.SetView(input);
-            builder.SetPositiveButton(GetString(ResourceConstant.String.add), (_, _) =>
+            builder.SetPositiveButton(GetString(initialName == null ? ResourceConstant.String.add : ResourceConstant.String.save), (_, _) =>
             {
                 var name = input.Text?.Trim();
-                if (!string.IsNullOrWhiteSpace(name)) onCreated(name);
+                if (!string.IsNullOrWhiteSpace(name)) onConfirmed(name);
             });
             builder.SetNegativeButton(GetString(ResourceConstant.String.cancel), (_, _) => { });
             builder.Show();
@@ -551,13 +720,21 @@ namespace HabitTracker
             public Habit? Habit;
         }
 
-        private List<Row> _rows;
+        private List<Row> _rows = [];
         private readonly Action<RecyclerView.ViewHolder> _onStartDrag;
+        private readonly Func<Habit, string?> _describe;
+        private readonly Action<int> _onEdit;
+        private readonly Action<int> _onArchive;
+        private readonly Func<int, int, bool> _onMoveBy;
 
-        public HabitAdapter(List<Habit> habits, Action<RecyclerView.ViewHolder> onStartDrag)
+        public HabitAdapter(Action<RecyclerView.ViewHolder> onStartDrag, Func<Habit, string?> describe,
+            Action<int> onEdit, Action<int> onArchive, Func<int, int, bool> onMoveBy)
         {
-            _rows = BuildRows(habits);
             _onStartDrag = onStartDrag;
+            _describe = describe;
+            _onEdit = onEdit;
+            _onArchive = onArchive;
+            _onMoveBy = onMoveBy;
         }
         
         private static List<Row> BuildRows(List<Habit> habits)
@@ -621,7 +798,9 @@ namespace HabitTracker
                 var n = newRows[newPos];
                 if (o.Header != null) return true;
                 return o.Habit!.Name == n.Habit!.Name &&
-                       o.Habit.ColorHex == n.Habit.ColorHex;
+                       o.Habit.ColorHex == n.Habit.ColorHex &&
+                       o.Habit.ScheduleDays == n.Habit.ScheduleDays &&
+                       o.Habit.ReminderMinutes == n.Habit.ReminderMinutes;
             }
         }
 
@@ -644,6 +823,9 @@ namespace HabitTracker
             var habitHolder = (HabitViewHolder)holder;
             var habit = row.Habit!;
             habitHolder.HabitName.Text = habit.Name;
+            var subtitle = _describe(habit);
+            habitHolder.Schedule.Text = subtitle;
+            habitHolder.Schedule.Visibility = subtitle == null ? ViewStates.Gone : ViewStates.Visible;
 
             if (string.IsNullOrEmpty(habit.ColorHex)) return;
             try
@@ -670,7 +852,18 @@ namespace HabitTracker
             var view = LayoutInflater.From(parent.Context)?.Inflate(ResourceConstant.Layout.item_habit, parent, false);
             var holder = new HabitViewHolder(view!);
             holder.DragHandle.SetOnTouchListener(new DragHandleTouchListener(holder, _onStartDrag));
+
+            // TalkBack alternatives to swipe (edit/archive) and drag (reorder)
+            var context = parent.Context!;
+            AddAction(ResourceConstant.String.edit, p => { _onEdit(p); return true; });
+            AddAction(ResourceConstant.String.archive, p => { _onArchive(p); return true; });
+            AddAction(ResourceConstant.String.move_up, p => _onMoveBy(p, -1));
+            AddAction(ResourceConstant.String.move_down, p => _onMoveBy(p, 1));
             return holder;
+
+            void AddAction(int labelRes, Func<int, bool> perform) =>
+                A11y.AddAction(view!, context.GetString(labelRes), () =>
+                    holder.BindingAdapterPosition != RecyclerView.NoPosition && perform(holder.BindingAdapterPosition));
         }
 
         private class HeaderViewHolder(View itemView) : RecyclerView.ViewHolder(itemView)
@@ -693,6 +886,7 @@ namespace HabitTracker
         private class HabitViewHolder(View itemView) : RecyclerView.ViewHolder(itemView)
         {
             public TextView HabitName { get; } = itemView.FindViewById<TextView>(ResourceConstant.Id.habit_name)!;
+            public TextView Schedule { get; } = itemView.FindViewById<TextView>(ResourceConstant.Id.habit_schedule)!;
             public View ColorIndicator { get; } = itemView.FindViewById<View>(ResourceConstant.Id.habit_color_indicator)!;
             public View DragHandle { get; } = itemView.FindViewById<View>(ResourceConstant.Id.habit_drag_handle)!;
         }

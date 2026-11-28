@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/habit_card"
@@ -24,14 +24,30 @@
             android:background="@drawable/circle_shape"
             android:layout_marginEnd="16dp" />
 
-        <TextView
-            android:id="@+id/habit_name"
+        <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:textSize="18sp"
-            android:textColor="@color/textColorPrimary"
-            android:fontFamily="sans-serif-medium" />
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/habit_name"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="18sp"
+                android:textColor="@color/textColorPrimary"
+                android:fontFamily="sans-serif-medium" />
+
+            <!-- Schedule and reminder, e.g. "Weekdays · 07:30"; hidden when neither is set -->
+            <TextView
+                android:id="@+id/habit_schedule"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:textSize="13sp"
+                android:textColor="@color/textColorSecondary"
+                android:visibility="gone" />
+        </LinearLayout>
 
         <ImageView
             android:id="@+id/habit_drag_handle"
@@ -39,7 +55,8 @@
             android:layout_height="24dp"
             android:src="@drawable/ic_drag_handle"
             app:tint="@color/textColorSecondary"
-            android:padding="2dp" />
+            android:padding="2dp"
+            android:importantForAccessibility="no" />
 
     </LinearLayout>
 

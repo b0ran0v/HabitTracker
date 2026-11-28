@@ -19,3 +19,13 @@ HabitTracker is a .NET Android application designed to help users track and mana
 1.  Clone the repository.
 2.  Open the solution in Visual Studio or your preferred .NET IDE.
 3.  Build and run the project on an Android emulator or physical device.
+
+## Running the tests
+
+The Android-free logic (database, backup format, schedules, statistics) is covered by a plain .NET test project that runs without an emulator:
+
+```
+dotnet test HabitTracker.Tests/HabitTracker.Tests.csproj
+```
+
+To build, install, and launch the app on a running emulator, use `run-emulator.ps1`.

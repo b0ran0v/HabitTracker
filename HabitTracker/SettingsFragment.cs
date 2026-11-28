@@ -7,7 +7,6 @@ using Toolbar = AndroidX.AppCompat.Widget.Toolbar;
 using Google.Android.Material.Button;
 using AlertDialog = Android.App.AlertDialog;
 using Fragment = AndroidX.Fragment.App.Fragment;
-using System.Text.Json;
 using HabitTracker.Data;
 
 namespace HabitTracker
@@ -27,6 +26,7 @@ namespace HabitTracker
 
         private MaterialButton? _toggleThemeButton;
         private MaterialButton? _reminderButton;
+        private TextView? _notificationWarning;
         private Database? _database;
         private string? _pendingExportJson;
 
@@ -34,7 +34,7 @@ namespace HabitTracker
         {
             var view = inflater.Inflate(ResourceConstant.Layout.fragment_settings, container, false);
 
-            _database = MainActivity.SharedDatabase;
+            _database = Database.Shared;
 
             var toolbar = view?.FindViewById<Toolbar>(ResourceConstant.Id.settings_toolbar);
             if (toolbar != null)
@@ -66,6 +66,11 @@ namespace HabitTracker
                 _reminderButton.Click += (_, _) => OnReminderButtonClick();
             }
 
+            // Reminders are useless while notifications are blocked; say so and link to the fix
+            _notificationWarning = view?.FindViewById<TextView>(ResourceConstant.Id.notification_warning);
+            if (_notificationWarning != null)
+                _notificationWarning.Click += (_, _) => OpenNotificationSettings();
+
             var exportButton = view?.FindViewById<MaterialButton>(ResourceConstant.Id.export_data_button);
             if (exportButton != null)
                 exportButton.Click += (_, _) => UiSafe.Run(Context, ExportDataAsync);
@@ -75,6 +80,45 @@ namespace HabitTracker
                 importButton.Click += (_, _) => LaunchImportPicker();
 
             return view;
+        }
+
+        public override void OnResume()
+        {
+            base.OnResume();
+            UpdateNotificationWarning();
+        }
+
+        public override void OnHiddenChanged(bool hidden)
+        {
+            base.OnHiddenChanged(hidden);
+            if (!hidden) UpdateNotificationWarning();
+        }
+
+#pragma warning disable CS0618, CS0672
+        public override void OnRequestPermissionsResult(int requestCode, string[] permissions,
+            Android.Content.PM.Permission[] grantResults)
+        {
+            base.OnRequestPermissionsResult(requestCode, permissions, grantResults);
+            UpdateNotificationWarning();
+        }
+#pragma warning restore CS0618, CS0672
+
+        private void UpdateNotificationWarning() => UiSafe.Run(Context, async () =>
+        {
+            if (Activity == null || _notificationWarning == null) return;
+            var anyReminder = ReminderScheduler.IsDailyEnabled(Activity) ||
+                              (await Database.Shared.GetHabitsAsync()).Any(h => h.ReminderMinutes.HasValue);
+            var blocked = anyReminder && !ReminderScheduler.NotificationsAllowed(Activity);
+            Activity?.RunOnUiThread(() =>
+                _notificationWarning?.Visibility = blocked ? ViewStates.Visible : ViewStates.Gone);
+        });
+
+        private void OpenNotificationSettings()
+        {
+            if (Activity == null) return;
+            var intent = new Intent(Android.Provider.Settings.ActionAppNotificationSettings);
+            intent.PutExtra(Android.Provider.Settings.ExtraAppPackage, Activity.PackageName);
+            StartActivity(intent);
         }
 
         private bool IsDarkModeActive()
@@ -191,8 +235,9 @@ namespace HabitTracker
                 .PutInt(ReminderHourKey, hour)?
                 .PutInt(ReminderMinuteKey, minute)?
                 .Apply();
-            ReminderReceiver.Schedule(Activity, hour, minute);
+            ReminderScheduler.ScheduleDaily(Activity, hour, minute);
             UpdateReminderButtonText();
+            UpdateNotificationWarning();
 
 #pragma warning disable CA1416, CS0618
             if (Build.VERSION.SdkInt >= BuildVersionCodes.Tiramisu &&
@@ -209,8 +254,9 @@ namespace HabitTracker
             if (Activity == null) return;
             var prefs = Activity.GetSharedPreferences(PrefsName, FileCreationMode.Private);
             prefs?.Edit()?.PutBoolean(ReminderEnabledKey, false)?.Apply();
-            ReminderReceiver.Cancel(Activity);
+            ReminderScheduler.CancelDaily(Activity);
             UpdateReminderButtonText();
+            UpdateNotificationWarning();
         }
 
         private async Task ExportDataAsync()
@@ -218,39 +264,31 @@ namespace HabitTracker
             if (Activity == null || _database == null) return;
             try
             {
-                var habits = await _database.GetAllHabitsAsync();
-                var completions = await _database.GetHabitCompletionsAsync();
-                var categories = await _database.GetCategoriesAsync();
-                var prefs = Activity.GetSharedPreferences("HabitTrackerPrefs", FileCreationMode.Private);
+                var prefs = Activity.GetSharedPreferences(PrefsName, FileCreationMode.Private);
                 var settings = new AppSettings
                 {
-                    ReminderEnabled = prefs?.GetBoolean("reminder_enabled", false) ?? false,
-                    ReminderHour = prefs?.GetInt("reminder_hour", 20) ?? 20,
-                    ReminderMinute = prefs?.GetInt("reminder_minute", 0) ?? 0,
+                    ReminderEnabled = prefs?.GetBoolean(ReminderEnabledKey, false) ?? false,
+                    ReminderHour = prefs?.GetInt(ReminderHourKey, 20) ?? 20,
+                    ReminderMinute = prefs?.GetInt(ReminderMinuteKey, 0) ?? 0,
                     Language = prefs?.GetString("app_language", null)
                 };
-                var export = new ExportData
-                {
-                    Habits = habits,
-                    Completions = completions,
-                    Categories = categories,
-                    Settings = settings
-                };
-                _pendingExportJson = JsonSerializer.Serialize(export, new JsonSerializerOptions { WriteIndented = true });
-                
+                _pendingExportJson = BackupSerializer.Serialize(await _database.ExportAsync(settings));
+
                 Activity.RunOnUiThread(() =>
                 {
+                    // A dated default name keeps earlier backups instead of overwriting one file
                     var intent = new Intent(Intent.ActionCreateDocument);
                     intent.AddCategory(Intent.CategoryOpenable);
                     intent.SetType("application/json");
-                    intent.PutExtra(Intent.ExtraTitle, "HabitTracker.json");
+                    intent.PutExtra(Intent.ExtraTitle, BackupSerializer.SuggestedFileName(DateTime.Now));
 #pragma warning disable CS0618
                     StartActivityForResult(intent, ExportRequestCode);
 #pragma warning restore CS0618
                 });
             }
-            catch
+            catch (Exception ex)
             {
+                Android.Util.Log.Error("HabitTracker", ex.ToString());
                 Activity.RunOnUiThread(() =>
                     Toast.MakeText(Activity, GetString(ResourceConstant.String.export_error), ToastLength.Short)?.Show());
             }
@@ -301,83 +339,89 @@ namespace HabitTracker
                 return;
             }
             if (requestCode != ImportRequestCode) return;
-
-            var confirmBuilder = new AlertDialog.Builder(Activity);
-            confirmBuilder.SetTitle(GetString(ResourceConstant.String.import_confirm_title));
-            confirmBuilder.SetMessage(GetString(ResourceConstant.String.import_confirm_message));
-            confirmBuilder.SetPositiveButton(GetString(ResourceConstant.String.ok),
-                (_, _) => UiSafe.Run(Context, () => ImportDataAsync(data.Data)));
-            confirmBuilder.SetNegativeButton(GetString(ResourceConstant.String.cancel), (_, _) => { });
-            confirmBuilder.Show();
+            UiSafe.Run(Context, () => ReadAndConfirmImportAsync(data.Data));
         }
 #pragma warning restore CS0618, CS0672
 
-        private async Task ImportDataAsync(Android.Net.Uri uri)
+        // The whole file is read and validated before anything is deleted; only a
+        // well-formed backup reaches the confirmation, and the replace itself is one
+        // database transaction, so a failure leaves the current data untouched.
+        private async Task ReadAndConfirmImportAsync(Android.Net.Uri uri)
         {
             if (Activity == null || _database == null) return;
+            ExportData data;
             try
             {
-                var stream = Activity.ContentResolver?.OpenInputStream(uri);
-                if (stream == null) throw new InvalidOperationException("Could not open file stream.");
+                var stream = Activity.ContentResolver?.OpenInputStream(uri)
+                             ?? throw new InvalidOperationException("Could not open file stream.");
                 string json;
                 await using (stream)
                 using (var reader = new StreamReader(stream))
                     json = await reader.ReadToEndAsync();
-
-                var import = JsonSerializer.Deserialize<ExportData>(json);
-                if (import?.Habits == null) throw new InvalidDataException();
-
-                await _database.ClearTablesAsync();
-                
-                var categoryIdMap = new Dictionary<int, int>();
-                foreach (var category in import.Categories ?? [])
-                {
-                    var oldId = category.Id;
-                    category.Id = 0;
-                    await _database.SaveCategoryAsync(category);
-                    categoryIdMap[oldId] = category.Id;
-                }
-
-                var habitIdMap = new Dictionary<int, int>();
-                foreach (var habit in import.Habits)
-                {
-                    var oldId = habit.Id;
-                    habit.Id = 0;
-                    if (habit.CategoryId != 0)
-                        habit.CategoryId = categoryIdMap.GetValueOrDefault(habit.CategoryId);
-                    else if (!string.IsNullOrWhiteSpace(habit.Category))
-                        habit.CategoryId = (await _database.GetOrCreateCategoryAsync(habit.Category)).Id;
-                    await _database.SaveHabitAsync(habit);
-                    habitIdMap[oldId] = habit.Id;
-                }
-
-                foreach (var completion in import.Completions ?? [])
-                {
-                    if (!habitIdMap.TryGetValue(completion.HabitId, out var newHabitId)) continue;
-                    completion.Id = 0;
-                    completion.HabitId = newHabitId;
-                    await _database.SaveHabitCompletionAsync(completion);
-                }
-
-                if (import.Settings != null) ApplyImportedSettings(import.Settings);
-
-                if (Context != null) HabitWidgetProvider.RequestUpdate(Context);
-                Activity.RunOnUiThread(() =>
-                    Toast.MakeText(Activity, GetString(ResourceConstant.String.import_success), ToastLength.Short)?.Show());
+                data = BackupSerializer.Parse(json);
             }
-            catch
+            catch (Exception ex)
             {
-                Activity?.RunOnUiThread(() =>
-                    Toast.MakeText(Activity, GetString(ResourceConstant.String.import_error), ToastLength.Short)?.Show());
+                Android.Util.Log.Warn("HabitTracker", ex.ToString());
+                var message = ex is BackupFormatException { Error: BackupError.NewerVersion }
+                    ? ResourceConstant.String.import_newer_version
+                    : ResourceConstant.String.import_error;
+                Activity.RunOnUiThread(() => Toast.MakeText(Activity, GetString(message), ToastLength.Long)?.Show());
+                return;
             }
+
+            Activity.RunOnUiThread(() =>
+            {
+                if (Activity == null) return;
+                var confirmBuilder = new AlertDialog.Builder(Activity);
+                confirmBuilder.SetTitle(GetString(ResourceConstant.String.import_confirm_title));
+                confirmBuilder.SetMessage(string.Format(GetString(ResourceConstant.String.import_confirm_message),
+                    data.Habits.Count, data.Completions.Count));
+                confirmBuilder.SetPositiveButton(GetString(ResourceConstant.String.ok),
+                    (_, _) => UiSafe.Run(Context, () => ImportDataAsync(data)));
+                confirmBuilder.SetNegativeButton(GetString(ResourceConstant.String.cancel), (_, _) => { });
+                confirmBuilder.Show();
+            });
         }
-        
-        private void ApplyImportedSettings(AppSettings settings)
+
+        private async Task ImportDataAsync(ExportData data)
         {
-            if (Context == null) return;
-            var prefs = Context.GetSharedPreferences("HabitTrackerPrefs", FileCreationMode.Private);
+            if (Activity == null || _database == null) return;
+            try
+            {
+                await _database.ImportAsync(data);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Error("HabitTracker", ex.ToString());
+                Activity?.RunOnUiThread(() =>
+                    Toast.MakeText(Activity, GetString(ResourceConstant.String.import_failed_unchanged), ToastLength.Long)?.Show());
+                return;
+            }
+
+            ReminderScheduler.SyncHabitReminders(Context);
+            if (Context != null) HabitWidgetProvider.RequestUpdate(Context);
+            Activity?.RunOnUiThread(() =>
+            {
+                if (Activity == null) return;
+                Toast.MakeText(Activity, GetString(ResourceConstant.String.import_success), ToastLength.Short)?.Show();
+                var languageChanged = data.Settings != null && ApplyImportedSettings(data.Settings);
+                UpdateReminderButtonText();
+                UpdateNotificationWarning();
+                // A different language only takes effect after the activity is recreated
+                if (languageChanged) Activity.Recreate();
+            });
+        }
+
+        // Returns true when the app language changed
+        private bool ApplyImportedSettings(AppSettings settings)
+        {
+            if (Context == null) return false;
+            var prefs = Context.GetSharedPreferences(PrefsName, FileCreationMode.Private);
             var editor = prefs?.Edit();
-            if (editor == null) return;
+            if (editor == null) return false;
+            var languageChanged = !string.IsNullOrEmpty(settings.Language) &&
+                                  settings.Language != prefs!.GetString("app_language", null);
 
             editor.PutBoolean("reminder_enabled", settings.ReminderEnabled);
             editor.PutInt("reminder_hour", settings.ReminderHour);
@@ -387,25 +431,10 @@ namespace HabitTracker
             editor.Apply();
 
             if (settings.ReminderEnabled)
-                ReminderReceiver.Schedule(Context, settings.ReminderHour, settings.ReminderMinute);
+                ReminderScheduler.ScheduleDaily(Context, settings.ReminderHour, settings.ReminderMinute);
             else
-                ReminderReceiver.Cancel(Context);
+                ReminderScheduler.CancelDaily(Context);
+            return languageChanged;
         }
-    }
-
-    public class ExportData
-    {
-        public List<Habit> Habits { get; set; } = [];
-        public List<HabitCompletion> Completions { get; set; } = [];
-        public List<Category> Categories { get; set; } = [];
-        public AppSettings? Settings { get; set; }
-    }
-
-    public class AppSettings
-    {
-        public bool ReminderEnabled { get; set; }
-        public int ReminderHour { get; set; } = 20;
-        public int ReminderMinute { get; set; }
-        public string? Language { get; set; }
     }
 }

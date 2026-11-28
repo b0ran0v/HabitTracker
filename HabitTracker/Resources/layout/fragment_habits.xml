@@ -20,6 +20,7 @@
 
         <androidx.recyclerview.widget.RecyclerView
             android:id="@+id/habits_list"
+            android:defaultFocusHighlightEnabled="false"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:padding="8dp"
@@ -60,6 +61,7 @@
         android:layout_height="wrap_content"
         android:text="@string/categories"
         style="@style/SecondaryButton"
+        android:layout_marginHorizontal="16dp"
         android:layout_marginTop="8dp" />
 
     <com.google.android.material.button.MaterialButton
@@ -68,6 +70,7 @@
         android:layout_height="wrap_content"
         android:text="@string/archived_habits"
         style="@style/SecondaryButton"
+        android:layout_marginHorizontal="16dp"
         android:layout_marginTop="8dp" />
 
 </LinearLayout>
